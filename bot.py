@@ -36,6 +36,7 @@ from telegram.ext import (
 from config import BOT_TOKEN, ADMIN_ID, QR_DIR
 import database as db
 import binance_pay as bp
+import backup_restore as br
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -680,6 +681,9 @@ async def show_admin_home(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         ],
         [
             IKB("⚙️ إعدادات الدفع والدعم", callback_data="adm_settings"),
+        ],
+        [
+            IKB("💾 النسخ الاحتياطي والاستعادة", callback_data="adm_backup_menu"),
         ],
         [IKB("🏠 العودة لواجهة المستخدم", callback_data="home")],
     ])
@@ -1407,11 +1411,91 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await show_admin_home(update, context)
             return
 
+        # ---------------- ADMIN: BACKUP / RESTORE ----------------
+        if data == "adm_backup_menu":
+            await q.answer()
+            clear_state(context)
+            kb = InlineKeyboardMarkup([
+                [IKB("📥 إنشاء نسخة احتياطية الآن", callback_data="adm_backup_create")],
+                [IKB("📤 استعادة من نسخة احتياطية", callback_data="adm_backup_restore")],
+                [IKB("🔙 لوحة تحكم الأدمن", callback_data="adm_home")],
+            ])
+            await safe_edit_or_send(
+                update,
+                "💾 <b>النسخ الاحتياطي والاستعادة</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                "• <b>إنشاء نسخة:</b> يرسل لك البوت ملف ZIP فيه قاعدة البيانات (المستخدمين، الأرصدة، الباقات، الشرائح، المشتريات) وصور QR.\n"
+                "• <b>استعادة:</b> ترسل ملف النسخة للبوت ويرجّع كل شيء كما كان وقتها.\n\n"
+                "🔒 النسخة لا تحتوي على توكن البوت ولا مفاتيح API (ملف .env).",
+                kb,
+            )
+            return
+
+        if data == "adm_backup_create":
+            await q.answer("⏳ جاري إنشاء النسخة...")
+            try:
+                zpath = await asyncio.to_thread(br.create_backup_zip)
+                info = await asyncio.to_thread(br.validate_backup_zip, zpath)
+                c = info["counts"]
+                with open(zpath, "rb") as fh:
+                    await context.bot.send_document(
+                        chat_id=ADMIN_ID, document=InputFile(fh, filename=os.path.basename(zpath)),
+                        caption=(f"✅ نسخة احتياطية\n👥 {c['users']} مستخدم | 🌍 {c['countries']} دولة | "
+                                 f"📦 {c['plans']} باقة | 📲 {c['esims']} شريحة | 🖼 {info['qr_files']} صورة QR\n"
+                                 "احتفظ بالملف في مكان آمن."),
+                    )
+                try:
+                    os.remove(zpath)
+                except OSError:
+                    pass
+            except Exception as exc:
+                logger.exception("backup failed")
+                await context.bot.send_message(chat_id=ADMIN_ID, text=f"⚠️ فشل إنشاء النسخة: {exc}")
+            return
+
+        if data == "adm_backup_restore":
+            await q.answer()
+            clear_state(context)
+            context.user_data["state"] = "ADM_RESTORE_WAIT"
+            await safe_edit_or_send(
+                update,
+                "📤 <b>استعادة نسخة احتياطية</b>\n\nأرسل الآن ملف النسخة (ZIP) اللي أخدته من البوت.\n"
+                "⚠️ الاستعادة هتستبدل البيانات الحالية. قبل التنفيذ البوت بيحفظ نسخة أمان من الوضع الحالي تلقائيًا.",
+                InlineKeyboardMarkup([[IKB("🔙 إلغاء", callback_data="adm_backup_menu")]]),
+            )
+            return
+
+        if data == "adm_backup_confirm":
+            zpath = (context.user_data.get("temp") or {}).get("restore_zip")
+            if not zpath or not os.path.exists(zpath):
+                await q.answer("⚠️ الملف غير موجود، ابدأ من جديد.", show_alert=True)
+                return
+            await q.answer("⏳ جاري الاستعادة...")
+            try:
+                res = await asyncio.to_thread(br.restore_from_zip, zpath)
+                clear_state(context)
+                await context.bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=("✅ تمت الاستعادة بنجاح.\n"
+                          f"🖼 صور QR المستعادة: {res['qr_restored']}\n"
+                          "🛟 نسخة أمان من الوضع السابق محفوظة على السيرفر:\n"
+                          f"<code>{html.escape(res['safety_backup'])}</code>"),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as exc:
+                logger.exception("restore failed")
+                await context.bot.send_message(chat_id=ADMIN_ID, text=f"⚠️ فشلت الاستعادة: {exc}")
+            try:
+                os.remove(zpath)
+            except OSError:
+                pass
+            await show_admin_home(update, context)
+            return
+
         # ---------------- ADMIN: COUNTRIES ----------------
         if data == "adm_countries":
             await q.answer()
             clear_state(context)
-            countries = db.get_countries()
+            countries = db.get_countries(include_archived=True)
             rows = [[IKB("➕ إضافة دولة جديدة", callback_data="adm_country_add")]]
             for c in countries:
                 rows.append([
@@ -1449,7 +1533,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if not country:
                 await show_admin_home(update, context)
                 return
-            plans = db.get_plans_by_country(country_id)
+            plans = db.get_plans_by_country(country_id, include_archived=True)
             text = (
                 f"🌍 <b>إدارة الدولة: {html.escape(country['name'])}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
@@ -1487,7 +1571,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             db.delete_country(country_id)
             await q.answer("🗑️ تم حذف الدولة وباقاتها بنجاح!", show_alert=True)
             # Return to countries list
-            countries = db.get_countries()
+            countries = db.get_countries(include_archived=True)
             rows = [[IKB("➕ إضافة دولة جديدة", callback_data="adm_country_add")]]
             for c in countries:
                 rows.append([
@@ -1504,7 +1588,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if data == "adm_plans_SelectCountry":
             await q.answer()
             clear_state(context)
-            countries = db.get_countries()
+            countries = db.get_countries(include_archived=True)
             if not countries:
                 await safe_edit_or_send(
                     update,
@@ -1668,7 +1752,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if data == "adm_inv_SelectCountry":
             await q.answer()
             clear_state(context)
-            countries = db.get_countries()
+            countries = db.get_countries(include_archived=True)
             if not countries:
                 await safe_edit_or_send(
                     update,
@@ -1697,7 +1781,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await q.answer()
             country_id = int(data.split(":")[1])
             country = db.get_country(country_id)
-            plans = db.get_plans_by_country(country_id)
+            plans = db.get_plans_by_country(country_id, include_archived=True)
             if not plans:
                 await safe_edit_or_send(
                     update,
@@ -2857,6 +2941,41 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await show_home(update, context)
         return
 
+
+    if state == "ADM_RESTORE_WAIT" and is_admin(user.id):
+        doc = msg.document
+        if not doc:
+            await msg.reply_text("أرسل ملف النسخة الاحتياطية (ZIP) كمستند.")
+            return
+        if (doc.file_size or 0) > br.MAX_ZIP_BYTES:
+            await msg.reply_text("⚠️ الملف أكبر من 20MB، تيليجرام لا يسمح للبوت بتحميله.")
+            return
+        import tempfile as _tf
+        zpath = os.path.join(_tf.mkdtemp(prefix="esimup_"), "restore.zip")
+        try:
+            tgfile = await context.bot.get_file(doc.file_id)
+            await tgfile.download_to_drive(zpath)
+            info = await asyncio.to_thread(br.validate_backup_zip, zpath)
+        except ValueError as exc:
+            await msg.reply_text(f"⚠️ {exc}")
+            return
+        except Exception as exc:
+            await msg.reply_text(f"⚠️ تعذر قراءة الملف: {exc}")
+            return
+        context.user_data.setdefault("temp", {})["restore_zip"] = zpath
+        c = info["counts"]
+        await msg.reply_text(
+            "🔎 <b>النسخة سليمة.</b> محتواها:\n"
+            f"👥 {c['users']} مستخدم | 🌍 {c['countries']} دولة | 📦 {c['plans']} باقة | "
+            f"📲 {c['esims']} شريحة | 🖼 {info['qr_files']} صورة QR\n\n"
+            "⚠️ هتستبدل البيانات الحالية بيها. تأكيد؟",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([
+                [IKB("✅ تأكيد الاستعادة", callback_data="adm_backup_confirm", style="danger")],
+                [IKB("❌ إلغاء", callback_data="adm_backup_menu")],
+            ]),
+        )
+        return
 
     # --------------------------------------------------------------------------
     # USER: DISCOUNT CODE ENTRY

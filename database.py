@@ -583,15 +583,16 @@ def add_country(name: str) -> Optional[int]:
             return None
 
 
-def get_countries() -> List[Dict[str, Any]]:
+def get_countries(include_archived: bool = False) -> List[Dict[str, Any]]:
+    join_archived = "" if include_archived else " AND p.is_archived = 0"
     with get_connection() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT c.*,
                    COUNT(DISTINCT p.id) AS plans_count,
                    SUM(CASE WHEN e.status = 'available' THEN 1 ELSE 0 END) AS available_stock
             FROM countries c
-            LEFT JOIN plans p ON p.country_id = c.id AND p.is_archived = 0
+            LEFT JOIN plans p ON p.country_id = c.id{join_archived}
             LEFT JOIN esims e ON e.plan_id = p.id
             GROUP BY c.id
             ORDER BY c.id ASC
